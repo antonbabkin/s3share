@@ -1,0 +1,9 @@
+.Renviron
+.Rprofile
+
+.posit/
+logs/
+
+
+renv/
+renv.lock
