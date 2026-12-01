@@ -1,0 +1,129 @@
+---
+title: "S3 Share API"
+format: html
+---
+
+# S3 Share API — Initial Design
+
+Initial draft to help me think through the overall architechture.
+
+## Purpose
+
+Provide authenticated colleagues with read/write access to one institution-provided, S3-compatible bucket without sharing the storage credentials.
+
+The service will be a lightweight Plumber API deployed on Posit Connect. It must support:
+
+- Programmatic access from R, curl, and similar clients.
+- A minimal browser interface for listing, downloading, and uploading objects.
+
+## Environment
+
+| Item | Decision |
+| --- | --- |
+| Posit Connect URL | [fill in] |
+| Authorized Connect users/groups | [fill in] |
+| S3-compatible service | [fill in] |
+| S3 endpoint and bucket | [fill in] |
+| Typical / maximum object size | [fill in] |
+| Test bucket or prefix | [fill in] |
+
+The storage provider may implement only part of the S3 API. Its capabilities must be tested rather than assumed.
+
+## Core features
+
+### Version 1
+
+- [ ] Require Posit Connect authentication.
+- [ ] List objects in the configured bucket or allowed prefix.
+- [ ] Download an object.
+- [ ] Upload an object.
+- [ ] Expose minimal HTML pages for listing and uploading.
+- [ ] Keep storage credentials only in Connect-managed runtime configuration.
+- [ ] Restrict all storage access to the configured endpoint, bucket, and prefixes.
+
+### Later, if needed
+
+- [ ] Delete or replace objects
+- [ ] Per-user or per-group permissions
+- [ ] Object metadata and checksums
+- [ ] Folders or project-specific prefixes
+- [ ] Quotas, search, versioning, or richer UI
+
+## Main design choice: object transfer
+
+Test the provider and choose one approach:
+
+1. **Proxy through Plumber:** simplest and likely compatible, but the API handles every transferred byte.
+2. **Presigned URLs:** lower API load, but only if the provider supports short-lived authenticated GET/PUT URLs.
+3. **Mixed:** proxy small transfers and use presigned URLs for large objects.
+
+Decision: [fill in after compatibility testing]
+
+## Proposed endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Service health |
+| `GET` | `/objects` | List objects |
+| `GET` | `/objects/{key}` | Download an object |
+| `PUT` | `/objects/{key}` | Upload an object |
+| `GET` | `/` | Minimal list/download page |
+| `POST` | `/upload` | Browser upload |
+
+JSON, byte-stream, and error response details are intentionally deferred until the core flow is agreed.
+
+## Access rules
+
+- Only users allowed by Posit Connect may use the API.
+- Initially, authorized users have the same permissions: [read-only / read-write]
+- Object keys must remain within allowed prefixes and be validated centrally.
+- Overwrite policy: [forbid / allow / ask later]
+- Delete policy: [disabled / allow / admin-only]
+
+## Minimal security requirements
+
+- Never include S3 credentials in source control, responses, or logs.
+- Never let request parameters select a different endpoint or bucket.
+- Enforce maximum upload size: [fill in].
+- Return generic errors rather than provider credentials, signed URLs, or stack traces.
+- Record uploads and other state-changing operations in an audit log: [minimum fields to decide].
+
+## Compatibility checks
+
+Before implementation, test:
+
+- [ ] List, get, put, and delete objects
+- [ ] Pagination
+- [ ] Presigned GET and PUT URLs
+- [ ] Multipart upload, if large files require it
+- [ ] TLS trust from the Connect runtime
+
+## First implementation slices
+
+1. Deploy a health endpoint with validated configuration.
+2. Authenticate a Connect user and report identity safely.
+3. List and download one object.
+4. Upload one object with a size limit.
+5. Add the minimal HTML interface.
+
+## Decisions needed
+
+1. Who may access the API?
+2. Do all users have write access?
+3. What is the maximum object size?
+4. Are overwrite and delete allowed?
+5. Which transfer approach does the provider support?
+
+
+# Testing
+
+
+```{bash}
+R -q -e 'plumber::plumb("plumber.R")$run(host = "127.0.0.1", port = 8000)'
+
+curl -L -G \
+  --data-urlencode 'key=README.md' \
+  http://127.0.0.1:8000/download
+```
+
+[browser url](http://127.0.0.1:8000/download?key=README.md)

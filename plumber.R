@@ -2,6 +2,29 @@ library(aws.s3)
 library(jsonlite)
 library(plumber)
 
+inlineContentType <- function(key) {
+    extension <- tolower(tools::file_ext(key))
+    types <- c(
+        txt = "text/plain; charset=utf-8",
+        md = "text/plain; charset=utf-8",
+        log = "text/plain; charset=utf-8",
+        json = "application/json; charset=utf-8",
+        html = "text/html; charset=utf-8",
+        htm = "text/html; charset=utf-8",
+        pdf = "application/pdf",
+        png = "image/png",
+        jpg = "image/jpeg",
+        jpeg = "image/jpeg",
+        gif = "image/gif",
+        svg = "image/svg+xml"
+    )
+
+    if (!extension %in% names(types)) {
+        return(NULL)
+    }
+    unname(types[[extension]])
+}
+
 s3PresignedGetUrl <- function(
     bucket,
     key,
@@ -131,15 +154,25 @@ function(res) {
     })
 }
 
-#* @get /download-readme
-function(res) {
+#* @get /download
+function(key = "", res) {
+    if (!nzchar(key) || nchar(key, type = "bytes") > 1024 ||
+        grepl("[\\x00-\\x1f\\x7f]", key, perl = TRUE)) {
+        res$status <- 400
+        return(list(error = "A valid object key is required"))
+    }
+
+    content_type <- inlineContentType(key)
+
     tryCatch({
+        # Warning: HTML and SVG can execute JavaScript. This risk is acceptable in this internal pilot project.
+        # More secure options: separating an untrusted-object origin, sanitizing, or forcing downloads.
         res$status <- 302
         res$setHeader("Location", s3PresignedGetUrl(
             bucket = Sys.getenv("S3_BUCKET"),
-            key = "README.md",
-            content_type = "text/plain; charset=utf-8",
-            content_disposition = "inline; filename=README.md"
+            key = key,
+            content_type = content_type,
+            content_disposition = if (!is.null(content_type)) "inline" else "attachment"
         ))
         res$body <- ""
         res
