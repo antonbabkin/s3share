@@ -133,24 +133,102 @@ function(req, res) {
 }
 
 
+listObjects <- function() {
+    objects <- aws.s3::get_bucket(
+        bucket = Sys.getenv("S3_BUCKET"),
+        base_url = Sys.getenv("AWS_S3_ENDPOINT"),
+        use_https = TRUE,
+        max = Inf
+    )
+    listing <- data.frame(
+        key = vapply(objects, `[[`, character(1), "Key"),
+        lastModified = vapply(objects, `[[`, character(1), "LastModified"),
+        stringsAsFactors = FALSE
+    )
+    listing <- listing[order(listing$key), , drop = FALSE]
+    rownames(listing) <- NULL
+    listing
+}
+
+escapeHtml <- function(text) {
+    text <- gsub("&", "&amp;", text, fixed = TRUE)
+    text <- gsub("<", "&lt;", text, fixed = TRUE)
+    text <- gsub(">", "&gt;", text, fixed = TRUE)
+    text <- gsub('"', "&quot;", text, fixed = TRUE)
+    gsub("'", "&#39;", text, fixed = TRUE)
+}
+
 #* @get /list
 #* @serializer json
 function(res) {
-
     tryCatch({
-        endpoint <- sub("/+$", "", Sys.getenv("AWS_S3_ENDPOINT"))
-        if (!nzchar(endpoint) || grepl("[:/]", endpoint)) {
-            stop("AWS_S3_ENDPOINT must be a hostname without a scheme or path")
-        }
-        objects <- aws.s3::get_bucket(
-            bucket = Sys.getenv("S3_BUCKET"),
-            base_url = endpoint,
-            use_https = TRUE
-        )
-        list(keys = vapply(objects, `[[`, character(1), "Key"))
+        list(objects = listObjects())
     }, error = function(error) {
         res$status <- 502
         list(error = "Unable to list S3 objects")
+    })
+}
+
+#* @get /browse
+#* @serializer html
+function(res) {
+    tryCatch({
+        objects <- listObjects()
+        rows <- if (nrow(objects)) {
+            vapply(seq_len(nrow(objects)), function(index) {
+                key <- objects$key[[index]]
+                href <- paste0("download?key=", URLencode(key, reserved = TRUE))
+                paste0(
+                    "      <tr>",
+                    "<td><a href=\"", escapeHtml(href), "\">",
+                    escapeHtml(key), "</a></td>",
+                    "<td><time class=\"local-time\" datetime=\"",
+                    escapeHtml(objects$lastModified[[index]]), "\">",
+                    escapeHtml(objects$lastModified[[index]]), "</time></td>",
+                    "</tr>"
+                )
+            }, character(1), USE.NAMES = FALSE)
+        } else {
+            "      <tr><td colspan=\"2\"><em>No objects</em></td></tr>"
+        }
+
+        title <- paste0("S3 objects in bucket \"", Sys.getenv("S3_BUCKET"), "\"")
+
+        paste(c(
+            "<!doctype html>",
+            "<html lang=\"en\">",
+            "  <head>",
+            "    <meta charset=\"utf-8\">",
+            "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "    <script>",
+            "      document.addEventListener('DOMContentLoaded', function () {",
+            "        document.querySelectorAll('time.local-time').forEach(function (element) {",
+            "          const date = new Date(element.dateTime);",
+            "          element.textContent = date.toLocaleString();",
+            "        });",
+            "      });",
+            "    </script>",
+            "    <title>",
+            title,
+            "    </title>",
+            "  </head>",
+            "  <body>",
+            "    <h1>",
+            title,
+            "    </h1>",
+            "    <table>",
+            "      <thead><tr><th>Key</th><th>Modified</th></tr></thead>",
+            "      <tbody>",
+            rows,
+            "      </tbody>",
+            "    </table>",
+            "  </body>",
+            "</html>"
+        ), collapse = "\n")
+    }, error = function(error) {
+        res$status <- 502
+        res$setHeader("Content-Type", "text/plain; charset=utf-8")
+        "Unable to list S3 objects"
     })
 }
 

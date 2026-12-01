@@ -117,13 +117,32 @@ Before implementation, test:
 
 # Testing
 
+Start in terminal for local testing.
 
 ```{bash}
 R -q -e 'plumber::plumb("plumber.R")$run(host = "127.0.0.1", port = 8000)'
+```
 
+## list
+
+[browser url](http://127.0.0.1:8000/browse)
+
+```{bash}
+curl http://127.0.0.1:8000/list
+```
+
+## download
+
+
+[browser url](http://127.0.0.1:8000/download?key=README.md)
+
+- `-L` (`--location`) follows HTTP redirects. Your endpoint returns a `302` redirect to the presigned S3 URL.
+- `-G` (`--get`) sends the supplied data as URL query parameters using `GET`.
+- `--data-urlencode` URL-encodes the parameter value safely.
+
+```{bash}
 curl -L -G \
   --data-urlencode 'key=README.md' \
   http://127.0.0.1:8000/download
 ```
 
-[browser url](http://127.0.0.1:8000/download?key=README.md)
