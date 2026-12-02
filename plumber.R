@@ -2,6 +2,7 @@ library(aws.s3)
 library(jsonlite)
 library(plumber)
 
+# Map only browser-safe/intentional response types; everything else is downloaded.
 inlineContentType <- function(key) {
     extension <- tolower(tools::file_ext(key))
     types <- c(
@@ -26,6 +27,8 @@ inlineContentType <- function(key) {
     unname(types[[extension]])
 }
 
+# aws.s3 signs ordinary requests but does not expose a presigning helper.
+# Construct SigV4 query authentication here; query parameters are signed.
 s3PresignedGetUrl <- function(
     bucket,
     key,
@@ -33,6 +36,7 @@ s3PresignedGetUrl <- function(
     content_type = NULL,
     content_disposition = NULL
 ) {
+    # This provider's signing endpoint prefixes the AWS-style region value.
     host <- Sys.getenv("AWS_S3_ENDPOINT")
     region <- Sys.getenv("AWS_DEFAULT_REGION")
     host <- paste0(region, ".", host)
@@ -40,6 +44,7 @@ s3PresignedGetUrl <- function(
     access_key <- Sys.getenv("AWS_ACCESS_KEY_ID")
     secret_key <- Sys.getenv("AWS_SECRET_ACCESS_KEY")
 
+    # Encode key segments separately so slashes retain their S3 path meaning.
     encoded_key <- paste(vapply(
         strsplit(key, "/", fixed = TRUE)[[1]],
         URLencode,
@@ -74,6 +79,7 @@ s3PresignedGetUrl <- function(
             URLencode(unname(query[[name]]), reserved = TRUE)
         )
     }
+    # SigV4 requires lexical query ordering; preserve that in both signing and URL.
     query <- query[sort(names(query), method = "radix")]
     canonical_query <- paste(vapply(names(query), encode_pair, character(1)), collapse = "&")
     canonical_request <- paste(
@@ -111,8 +117,7 @@ s3PresignedGetUrl <- function(
     )
 }
 
-# Returns a list containing "user" and "groups" information 
-# populated by incoming request data.
+# Posit Connect injects authenticated user metadata into this trusted header.
 getUserMetadata <- function(req) {
     rawUserData <- req[["HTTP_RSTUDIO_CONNECT_CREDENTIALS"]]
     if (!is.null(rawUserData)) {
@@ -134,6 +139,7 @@ function(req, res) {
 }
 
 
+# Shared listing data for both JSON and HTML presentations.
 listObjects <- function() {
     objects <- aws.s3::get_bucket(
         bucket = Sys.getenv("S3_BUCKET"),
@@ -188,6 +194,7 @@ function(res) {
 function(res) {
     tryCatch({
         objects <- listObjects()
+        # The page intentionally has no template engine; keys are escaped at insertion.
         rows <- if (nrow(objects)) {
             vapply(seq_len(nrow(objects)), function(index) {
                 key <- objects$key[[index]]
@@ -244,6 +251,7 @@ function(res) {
             "              let rightValue = rightCell.textContent.trim();",
             "              if (column === 1) { leftValue = Number(leftCell.dataset.bytes); rightValue = Number(rightCell.dataset.bytes); }",
             "              if (column === 2) { leftValue = Date.parse(leftCell.querySelector('time').dateTime); rightValue = Date.parse(rightCell.querySelector('time').dateTime); }",
+            "              // Size uses data-bytes and dates use ISO datetime for numeric sorting.",
             "              const comparison = column === 0 ? leftValue.localeCompare(rightValue) : leftValue - rightValue;",
             "              return direction === 'ascending' ? comparison : -comparison;",
             "            });",
@@ -287,6 +295,7 @@ function(res) {
     })
 }
 
+# S3 keys are flat names: prefixes are allowed, but filesystem-style paths are not.
 validateObjectKey <- function(key) {
     if (!nzchar(key) || nchar(key, type = "bytes") > 1024 ||
         startsWith(key, "/") ||
@@ -296,6 +305,7 @@ validateObjectKey <- function(key) {
     key
 }
 
+# Plumber multipart parsing provides file bytes plus the browser-supplied filename.
 uploadObject <- function(file_part, requested_key = NULL) {
     if (is.null(file_part) || is.null(file_part$value) ||
         length(file_part$value) == 0L) {
@@ -325,6 +335,7 @@ uploadObject <- function(file_part, requested_key = NULL) {
         base_url = Sys.getenv("AWS_S3_ENDPOINT"),
         use_https = TRUE
     )
+    # A missing object is expected; muffle only aws.s3's exact 404 message.
     exists <- withCallingHandlers(
         do.call(aws.s3::object_exists, c(list(
             object = key,
@@ -343,6 +354,7 @@ uploadObject <- function(file_part, requested_key = NULL) {
         stop(paste("Object already exists:", key))
     }
 
+    # aws.s3 0.3.22 uses a named file argument for a binary, single-PUT upload.
     temp_file <- tempfile("s3-upload-")
     on.exit(unlink(temp_file), add = TRUE)
     writeBin(file_part$value, temp_file)
@@ -364,6 +376,7 @@ uploadObject <- function(file_part, requested_key = NULL) {
     )
 }
 
+# Non-file multipart fields arrive as raw vectors and need explicit decoding.
 multipartText <- function(part) {
     if (is.null(part) || is.null(part$value)) {
         return(NULL)
@@ -446,7 +459,8 @@ function(key = "", res) {
     content_type <- inlineContentType(key)
 
     tryCatch({
-        # Warning: HTML and SVG can execute JavaScript. This risk is acceptable in this internal pilot project.
+        # The presigned URL overrides S3 response metadata; HTML/SVG may execute JavaScript.
+        # This pilot accepts that risk; future hardening can force those types to download.
         # More secure options: separating an untrusted-object origin, sanitizing, or forcing downloads.
         res$status <- 302
         res$setHeader("Location", s3PresignedGetUrl(
