@@ -139,6 +139,41 @@ function(req, res) {
 }
 
 
+objectIsPublic <- function(key) {
+    acl <- aws.s3::get_acl(
+        object = key,
+        bucket = Sys.getenv("S3_BUCKET"),
+        base_url = Sys.getenv("AWS_S3_ENDPOINT"),
+        use_https = TRUE
+    )
+    document <- xml2::read_xml(acl)
+    grants <- xml2::xml_find_all(document, "//*[local-name()='Grant']")
+    any(vapply(grants, function(grant) {
+        uri <- xml2::xml_text(xml2::xml_find_first(grant, ".//*[local-name()='URI']"))
+        permission <- xml2::xml_text(xml2::xml_find_first(
+            grant,
+            ".//*[local-name()='Permission']"
+        ))
+        grepl("/AllUsers$", uri, ignore.case = TRUE) &&
+            identical(permission, "READ")
+    }, logical(1)))
+}
+
+publicObjectUrl <- function(key) {
+    encoded_key <- paste(vapply(
+        strsplit(key, "/", fixed = TRUE)[[1]],
+        URLencode,
+        character(1),
+        reserved = TRUE
+    ), collapse = "/")
+    paste0(
+        "https://", Sys.getenv("AWS_DEFAULT_REGION"), ".",
+        Sys.getenv("AWS_S3_ENDPOINT"), "/",
+        URLencode(Sys.getenv("S3_BUCKET"), reserved = TRUE), "/",
+        encoded_key
+    )
+}
+
 # Shared listing data for both JSON and HTML presentations.
 listObjects <- function() {
     objects <- aws.s3::get_bucket(
@@ -151,6 +186,7 @@ listObjects <- function() {
         key = vapply(objects, `[[`, character(1), "Key"),
         size = vapply(objects, `[[`, numeric(1), "Size"),
         lastModified = vapply(objects, `[[`, character(1), "LastModified"),
+        public = vapply(objects, function(object) objectIsPublic(object[["Key"]]), logical(1)),
         stringsAsFactors = FALSE
     )
     listing <- listing[order(listing$key), , drop = FALSE]
@@ -199,6 +235,13 @@ function(res) {
             vapply(seq_len(nrow(objects)), function(index) {
                 key <- objects$key[[index]]
                 href <- paste0("api/download?key=", URLencode(key, reserved = TRUE))
+                public_link <- if (isTRUE(objects$public[[index]])) {
+                    paste0(
+                        "<a href=\"", escapeHtml(publicObjectUrl(key)), "\">Link</a>"
+                    )
+                } else {
+                    ""
+                }
                 paste0(
                     "      <tr>",
                     "<td><a href=\"", escapeHtml(href), "\">",
@@ -208,11 +251,13 @@ function(res) {
                     "<td><time class=\"local-time\" datetime=\"",
                     escapeHtml(objects$lastModified[[index]]), "\">",
                     escapeHtml(objects$lastModified[[index]]), "</time></td>",
+                    "<td data-public=\"", as.integer(objects$public[[index]]), "\">",
+                    public_link, "</td>",
                     "</tr>"
                 )
             }, character(1), USE.NAMES = FALSE)
         } else {
-            "      <tr><td colspan=\"3\"><em>No objects</em></td></tr>"
+            "      <tr><td colspan=\"4\"><em>No objects</em></td></tr>"
         }
 
         title <- paste0("S3 objects in bucket \"", Sys.getenv("S3_BUCKET"), "\"")
@@ -251,7 +296,8 @@ function(res) {
             "              let rightValue = rightCell.textContent.trim();",
             "              if (column === 1) { leftValue = Number(leftCell.dataset.bytes); rightValue = Number(rightCell.dataset.bytes); }",
             "              if (column === 2) { leftValue = Date.parse(leftCell.querySelector('time').dateTime); rightValue = Date.parse(rightCell.querySelector('time').dateTime); }",
-            "              // Size uses data-bytes and dates use ISO datetime for numeric sorting.",
+            "              if (column === 3) { leftValue = Number(leftCell.dataset.public); rightValue = Number(rightCell.dataset.public); }",
+            "              // Size/public use numeric attributes; dates use ISO datetime for numeric sorting.",
             "              const comparison = column === 0 ? leftValue.localeCompare(rightValue) : leftValue - rightValue;",
             "              return direction === 'ascending' ? comparison : -comparison;",
             "            });",
@@ -280,6 +326,7 @@ function(res) {
             "        <th data-column=\"0\" data-sort-direction=\"ascending\" aria-sort=\"ascending\"><button type=\"button\">Key</button></th>",
             "        <th data-column=\"1\"><button type=\"button\">Size</button></th>",
             "        <th data-column=\"2\"><button type=\"button\">Modified</button></th>",
+            "        <th data-column=\"3\"><button type=\"button\">Public</button></th>",
             "      </tr></thead>",
             "      <tbody>",
             rows,
@@ -306,7 +353,7 @@ validateObjectKey <- function(key) {
 }
 
 # Plumber multipart parsing provides file bytes plus the browser-supplied filename.
-uploadObject <- function(file_part, requested_key = NULL) {
+uploadObject <- function(file_part, requested_key = NULL, public = FALSE) {
     if (is.null(file_part) || is.null(file_part$value) ||
         length(file_part$value) == 0L) {
         stop("A file is required")
@@ -359,12 +406,16 @@ uploadObject <- function(file_part, requested_key = NULL) {
     on.exit(unlink(temp_file), add = TRUE)
     writeBin(file_part$value, temp_file)
 
-    uploaded <- do.call(aws.s3::put_object, c(list(
+    upload_args <- list(
         file = temp_file,
         object = key,
         bucket = Sys.getenv("S3_BUCKET"),
         multipart = FALSE
-    ), s3_args))
+    )
+    if (isTRUE(public)) {
+        upload_args$acl <- "public-read"
+    }
+    uploaded <- do.call(aws.s3::put_object, c(upload_args, s3_args))
     if (!isTRUE(uploaded)) {
         stop("S3 did not confirm the upload")
     }
@@ -372,11 +423,17 @@ uploadObject <- function(file_part, requested_key = NULL) {
     list(
         key = key,
         byteSize = byte_size,
-        lastModified = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+        lastModified = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+        public = isTRUE(public)
     )
 }
 
 # Non-file multipart fields arrive as raw vectors and need explicit decoding.
+multipartFlag <- function(part) {
+    value <- multipartText(part)
+    !is.null(value) && tolower(value) %in% c("1", "true", "yes", "on")
+}
+
 multipartText <- function(part) {
     if (is.null(part) || is.null(part$value)) {
         return(NULL)
@@ -390,7 +447,8 @@ function(req, res) {
     tryCatch({
         uploadObject(
             file_part = req$body$file,
-            requested_key = multipartText(req$body$key)
+            requested_key = multipartText(req$body$key),
+            public = multipartFlag(req$body$public)
         )
     }, error = function(error) {
         message <- conditionMessage(error)
@@ -421,6 +479,7 @@ function() {
         "    <form method=\"post\" action=\"upload\" enctype=\"multipart/form-data\">",
         "      <p><label>File: <input type=\"file\" name=\"file\" required></label></p>",
         "      <p><label>Object key (optional): <input type=\"text\" name=\"key\"></label></p>",
+        "      <p><label><input type=\"checkbox\" name=\"public\" value=\"true\"> Make public</label></p>",
         "      <button type=\"submit\">Upload</button>",
         "    </form>",
         "  </body>",
@@ -433,7 +492,8 @@ function(req, res) {
     tryCatch({
         uploadObject(
             file_part = req$body$file,
-            requested_key = multipartText(req$body$key)
+            requested_key = multipartText(req$body$key),
+            public = multipartFlag(req$body$public)
         )
         res$status <- 303
         res$setHeader("Location", "browse")
