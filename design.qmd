@@ -3,116 +3,134 @@ title: "S3 Share API"
 format: html
 ---
 
-# S3 Share API — Initial Design
+# Design
 
-Initial draft to help me think through the overall architechture.
+This document describes the behavior currently implemented in `plumber.R`.
 
-## Purpose
+## Overview
 
-Provide authenticated colleagues with read/write access to one institution-provided, S3-compatible bucket without sharing the storage credentials.
+S3 Share is a single-file Plumber application that exposes one configured S3-compatible bucket through JSON endpoints and minimal HTML pages. It is intended to run on Posit Connect, allowing clients to use the application without receiving the storage credentials.
 
-The service will be a lightweight Plumber API deployed on Posit Connect. It must support:
+The implementation is a mixed transfer design:
 
-- Programmatic access from R, curl, and similar clients.
-- A minimal browser interface for listing, downloading, and uploading objects.
+- **Uploads proxy through Plumber.** The multipart request is fully parsed into memory, written to a temporary file, and sent to S3 with a single `put_object()` request.
+- **Downloads redirect to S3.** Plumber constructs a SigV4 presigned GET URL with a ten-minute lifetime and returns an HTTP 302 response. The object bytes do not pass through Plumber.
 
-## Environment
+```{mermaid}
+flowchart LR
+    Client[Browser or API client]
+    Plumber[Plumber application]
+    S3[S3-compatible bucket]
 
-| Item | Decision |
+    Client -->|list or upload| Plumber
+    Plumber -->|list, ACL, existence, or PUT request| S3
+    S3 -->|listing and operation result| Plumber
+    Plumber -->|JSON or HTML| Client
+    Client -->|download request| Plumber
+    Plumber -->|302 with ten-minute presigned URL| Client
+    Client -->|GET object directly| S3
+```
+
+## Runtime configuration
+
+The application reads storage configuration from these environment variables at operation time:
+
+| Variable | Purpose |
 | --- | --- |
-| Posit Connect URL | [fill in] |
-| Authorized Connect users/groups | [fill in] |
-| S3-compatible service | [fill in] |
-| S3 endpoint and bucket | [fill in] |
-| Typical / maximum object size | [fill in] |
-| Test bucket or prefix | [fill in] |
+| `AWS_ACCESS_KEY_ID` | S3 access key used by `aws.s3` and presigning |
+| `AWS_SECRET_ACCESS_KEY` | S3 secret used by `aws.s3` and presigning |
+| `AWS_S3_ENDPOINT` | Provider endpoint, without the region prefix used for presigned URLs |
+| `AWS_DEFAULT_REGION` | Region used for signing and endpoint construction |
+| `S3_BUCKET` | Bucket used for every storage operation |
 
-The storage provider may implement only part of the S3 API. Its capabilities must be tested rather than assumed.
+The configured endpoint and bucket cannot be selected by request parameters. Credentials are not added to response bodies, although production deployment must still ensure that logging and runtime configuration do not expose them. The current code does not validate the configuration at startup.
 
-## Core features
+## Components and helpers
 
-### Version 1
+All implementation code is contained in `plumber.R`.
 
-- [ ] Require Posit Connect authentication.
-- [ ] List objects in the configured bucket or allowed prefix.
-- [ ] Download an object.
-- [ ] Upload an object.
-- [ ] Expose minimal HTML pages for listing and uploading.
-- [ ] Keep storage credentials only in Connect-managed runtime configuration.
-- [ ] Restrict all storage access to the configured endpoint, bucket, and prefixes.
+- `s3PresignedGetUrl()` manually constructs an AWS Signature Version 4 query-authenticated GET URL because the installed `aws.s3` version does not expose a presigning helper. It canonicalizes the object path and query string, signs with `aws.signature::signature_v4()`, and defaults the lifetime to 600 seconds.
+- `getUserMetadata()` parses the trusted `HTTP_RSTUDIO_CONNECT_CREDENTIALS` header injected by Connect. Only the `/hello` endpoint currently uses it.
+- `objectIsPublic()` retrieves an object's ACL and recognizes a `READ` grant for the `AllUsers` group.
+- `publicObjectUrl()` constructs the provider URL for an object that has a public-read ACL.
+- `listObjects()` is the shared listing implementation used by both the JSON and HTML interfaces.
+- `validateObjectKey()` applies the application-wide object-key validation used by upload and download.
+- `uploadObject()` contains the shared upload behavior used by the browser and JSON API routes.
 
-### Later, if needed
+## Object listing
 
-- [ ] Delete or replace objects
-- [ ] Per-user or per-group permissions
-- [ ] Object metadata and checksums
-- [ ] Folders or project-specific prefixes
-- [ ] Quotas, search, versioning, or richer UI
+`listObjects()` calls `aws.s3::get_bucket()` with `max = Inf` for the configured bucket. It converts the provider result into a data frame with these fields:
 
-## Main design choice: object transfer
+| Field | Meaning |
+| --- | --- |
+| `key` | S3 object key |
+| `size` | Object size in bytes |
+| `lastModified` | Provider-supplied modification timestamp |
+| `public` | Whether the ACL grants anonymous read access |
 
-Test the provider and choose one approach:
+The listing is sorted by key. Public status is not included in the bucket listing response, so the application issues one `get_acl()` request per object. Consequently, listing requires $1 + n$ S3 requests for $n$ objects and its latency and request count grow linearly with bucket size.
 
-1. **Proxy through Plumber:** simplest and likely compatible, but the API handles every transferred byte.
-2. **Presigned URLs:** lower API load, but only if the provider supports short-lived authenticated GET/PUT URLs.
-3. **Mixed:** proxy small transfers and use presigned URLs for large objects.
+`GET /api/list` serializes the data frame as `{ "objects": [...] }`. Listing failures return status 502 with a generic error message.
 
-Decision: [fill in after compatibility testing]
+`GET /browse` renders the same data as an HTML table. Keys and generated URLs are HTML-escaped. The table includes client-side sorting by key, byte size, modification time, and public status; modification times are converted to the browser's local time zone. Objects with a public-read ACL receive a direct provider link. The page also links to the upload form.
 
-## Proposed endpoints
+## Downloads
 
-| Method | Path | Purpose |
+`GET /api/download?key=...` validates the requested key and returns a 302 redirect to a signed provider URL. It does not check that the object exists before redirecting; S3 reports a missing object to the client when the URL is followed.
+
+The signing endpoint is constructed as `https://<region>.<AWS_S3_ENDPOINT>/<bucket>/<encoded-key>`. Key segments are URL-encoded independently so slash-separated prefixes retain their S3 path meaning. The canonical SigV4 request signs the host and these query parameters, including the expiration, credential scope, and optional response metadata overrides:
+
+- Known document and image extensions receive an explicit `response-content-type` and `Content-Disposition: inline` behavior.
+- Other extensions receive attachment behavior.
+- HTML and SVG are intentionally included in the inline types. This can execute active content supplied by an uploader in the destination browser and is accepted as a current pilot risk.
+
+Failure to validate a key returns status 400. Failure while constructing the signed URL returns status 500 with a generic response.
+
+## Uploads
+
+Both upload routes pass Plumber's parsed multipart file part to `uploadObject()`. The implementation currently requires the complete body to be available in memory.
+
+The upload sequence is:
+
+1. Require a non-empty multipart `file` value.
+2. Enforce a 100 MiB maximum, calculated as $100 \times 1024^2$ bytes.
+3. Require a filename, reduce the browser-supplied name to `basename()` for the optional default key, and decode multipart text fields explicitly from raw values.
+4. Use the requested `key` when non-empty; otherwise use the uploaded filename.
+5. Validate the key and check whether the object already exists.
+6. Write the bytes to a temporary file, removing it on exit.
+7. Call `put_object()` with `multipart = FALSE`, so the upload is a single PUT.
+8. Return `key`, `byteSize`, the current UTC time as `lastModified`, and `public`.
+
+An existing object is not overwritten. The existence check and upload are separate requests, so this policy is not atomic: another writer can create the key between them. `public=true`, including the browser checkbox, adds the `public-read` canned ACL. Otherwise ACL selection is left to the provider or bucket defaults.
+
+`POST /api/upload` accepts multipart fields named `file`, `key`, and `public` and returns JSON. It maps duplicate keys to 409, files over the limit to 413, and other validation or provider errors to 400. `POST /upload` uses the same behavior for the browser form, redirects successful uploads to `browse` with status 303, and returns a plain-text error with status 400 on failure.
+
+## Keys and access control
+
+`validateObjectKey()` requires a non-empty key no longer than 1024 bytes. A key cannot begin with `/` or contain ASCII control characters, but otherwise may contain slash-separated prefixes and does not have to use a configured prefix.
+
+The code does not maintain an independent authorization policy. Connect can protect the published Plumber application, but Plumber itself does not reject unauthenticated requests or enforce users, groups, roles, or read/write permissions. Every caller that can reach the application can list, download, and upload; callers can also request a public-read ACL during upload. The `/hello` identity response is informational and is not an authentication filter.
+
+## Endpoints
+
+| Method | Path | Current behavior |
 | --- | --- | --- |
-| `GET` | `/health` | Service health |
-| `GET` | `/objects` | List objects |
-| `GET` | `/objects/{key}` | Download an object |
-| `PUT` | `/objects/{key}` | Upload an object |
-| `GET` | `/` | Minimal list/download page |
-| `POST` | `/upload` | Browser upload |
+| `GET` | `/hello` | Reports Connect user metadata when present; otherwise greets an anonymous caller. |
+| `GET` | `/api/list` | Lists keys, byte sizes, modification times, and public ACL status as JSON. |
+| `GET` | `/browse` | Renders the sortable HTML object table and links to upload. |
+| `GET` | `/api/download` | Validates `key` and redirects to a ten-minute presigned GET URL. |
+| `POST` | `/api/upload` | Accepts a multipart file and returns JSON upload metadata. |
+| `GET` | `/upload` | Renders the browser multipart upload form. |
+| `POST` | `/upload` | Uploads through the browser and redirects to the listing. |
 
-JSON, byte-stream, and error response details are intentionally deferred until the core flow is agreed.
+## Operational characteristics and risks
 
-## Access rules
-
-- Only users allowed by Posit Connect may use the API.
-- Initially, authorized users have the same permissions: [read-only / read-write]
-- Object keys must remain within allowed prefixes and be validated centrally.
-- Overwrite policy: [forbid / allow / ask later]
-- Delete policy: [disabled / allow / admin-only]
-
-## Minimal security requirements
-
-- Never include S3 credentials in source control, responses, or logs.
-- Never let request parameters select a different endpoint or bucket.
-- Enforce maximum upload size: [fill in].
-- Return generic errors rather than provider credentials, signed URLs, or stack traces.
-- Record uploads and other state-changing operations in an audit log: [minimum fields to decide].
-
-## Compatibility checks
-
-Before implementation, test:
-
-- [ ] List, get, put, and delete objects
-- [ ] Pagination
-- [ ] Presigned GET and PUT URLs
-- [ ] Multipart upload, if large files require it
-- [ ] TLS trust from the Connect runtime
-
-## First implementation slices
-
-1. Deploy a health endpoint with validated configuration.
-2. Authenticate a Connect user and report identity safely.
-3. List and download one object.
-4. Upload one object with a size limit.
-5. Add the minimal HTML interface.
-
-## Decisions needed
-
-1. Who may access the API?
-2. Do all users have write access?
-3. What is the maximum object size?
-4. Are overwrite and delete allowed?
-5. Which transfer approach does the provider support?
+- Listing has an $O(n)$ additional ACL-request cost.
+- Uploads have a maximum application payload of 100 MiB and no streaming or multipart-upload support.
+- The overwrite check is vulnerable to a create race and does not provide compare-and-set semantics.
+- Upload error responses may include provider or implementation `conditionMessage()` text rather than a uniformly generic message.
+- There is no application audit log, health check, automated test suite, or startup configuration validation.
+- Provider compatibility with pagination, larger transfers, multipart operations, and Connect runtime TLS is not established by tests in the repository.
 
 
 # Testing
@@ -131,9 +149,17 @@ R -q -e 'plumber::plumb("plumber.R")$run(host = "127.0.0.1", port = 8000)'
 curl http://127.0.0.1:8000/api/list
 ```
 
+```{r}
+library(httr2)
+request("http://127.0.0.1:8000/api/list") |>
+  req_perform() |>
+  resp_body_json()
+```
+
+
 ## download
 
-[browser url](http://127.0.0.1:8000/download?key=README.md)
+[browser URL](http://127.0.0.1:8000/api/download?key=README.md)
 
 - `-L` (`--location`) follows HTTP redirects. Your endpoint returns a `302` redirect to the presigned S3 URL.
 - `-G` (`--get`) sends the supplied data as URL query parameters using `GET`.
@@ -154,3 +180,54 @@ curl -F 'file=@design.qmd' \
      -F 'key=test/design.qmd' \
      http://127.0.0.1:8000/api/upload
 ```
+
+# Future work
+
+The original design proposed capabilities that are not currently implemented or are not enforced by the application. They are listed here without being represented as current behavior.
+
+## Authentication and authorization
+
+- Require Connect authentication in application policy and enforce it for every storage route rather than relying solely on deployment configuration.
+- Define authorized Connect users and groups.
+- Decide whether authorized users all have the same permissions or should have separate read and write capabilities.
+- Add per-user, per-group, or prefix-scoped permissions.
+
+## Object scope and lifecycle
+
+- Restrict listing, download, upload, and future operations to centrally configured allowed prefixes.
+- Decide and implement the production overwrite policy with atomic provider semantics.
+- Add deletion and replacement if required, with explicit administrative policy.
+- Support folders or project-specific prefixes as an application-level namespace rather than only accepting arbitrary S3 keys.
+- Add object metadata, checksums, versioning, quotas, search, and richer management UI if those use cases become necessary.
+
+## API and transfer design
+
+- Add a health endpoint that validates required runtime configuration and storage connectivity.
+- Add the initially proposed REST-style routes (`/`, `/objects`, and `PUT /objects/{key}`) or document the current route shape as final.
+- Test and implement presigned PUT URLs where provider compatibility and client workflows justify them.
+- Add multipart upload and, potentially, resumable transfer for files that exceed the single-request limits.
+- Test bucket-list pagination and provider-specific list behavior explicitly.
+
+## Security and operations
+
+- Keep and verify storage credentials exclusively in Connect-managed runtime configuration for production.
+- Return a consistent generic error policy from all routes, excluding provider errors, credentials, stack traces, and unintended signed URLs.
+- Record state-changing operations in an audit log and define required fields such as actor, operation, key, timestamp, byte size, and result.
+- Reassess inline HTML and SVG delivery; safer options include forcing download, sanitization, or serving untrusted objects from a separate origin.
+- Add automated compatibility tests for list, get, put, delete, presigning, multipart behavior, pagination, and TLS trust.
+- Add startup configuration validation and automated tests for authentication, key restrictions, listing, downloads, uploads, errors, and public ACL handling.
+
+## Deployment decisions still needed
+
+The following environment and policy values were placeholders in the initial design and have not been resolved in the repository:
+
+| Decision | Current state |
+| --- | --- |
+| Posit Connect URL | Not recorded in application code or documentation |
+| Authorized Connect users/groups | Not defined or enforced by the application |
+| S3-compatible provider | Configured externally at runtime |
+| Endpoint, bucket, region | Configured through environment variables |
+| Typical and production maximum object size | Code limit is 100 MiB; no documented typical size |
+| Test bucket or prefix | Not defined in the implementation |
+| Final read/write policy | Every caller reaching the app currently has both |
+| Final overwrite/delete policy | Overwrite is checked and rejected; delete is absent |
