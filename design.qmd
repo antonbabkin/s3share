@@ -128,11 +128,10 @@ R -q -e 'plumber::plumb("plumber.R")$run(host = "127.0.0.1", port = 8000)'
 [browser url](http://127.0.0.1:8000/browse)
 
 ```{bash}
-curl http://127.0.0.1:8000/list
+curl http://127.0.0.1:8000/api/list
 ```
 
 ## download
-
 
 [browser url](http://127.0.0.1:8000/download?key=README.md)
 
@@ -143,6 +142,15 @@ curl http://127.0.0.1:8000/list
 ```{bash}
 curl -L -G \
   --data-urlencode 'key=README.md' \
-  http://127.0.0.1:8000/download
+  http://127.0.0.1:8000/api/download
 ```
 
+## upload
+
+[browser url](http://127.0.0.1:8000/upload)
+
+```{bash}
+curl -F 'file=@design.qmd' \
+     -F 'key=test/design.qmd' \
+     http://127.0.0.1:8000/api/upload
+```

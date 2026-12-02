@@ -7,6 +7,7 @@ inlineContentType <- function(key) {
     types <- c(
         txt = "text/plain; charset=utf-8",
         md = "text/plain; charset=utf-8",
+        qmd = "text/plain; charset=utf-8",
         log = "text/plain; charset=utf-8",
         json = "application/json; charset=utf-8",
         html = "text/html; charset=utf-8",
@@ -142,12 +143,25 @@ listObjects <- function() {
     )
     listing <- data.frame(
         key = vapply(objects, `[[`, character(1), "Key"),
+        size = vapply(objects, `[[`, numeric(1), "Size"),
         lastModified = vapply(objects, `[[`, character(1), "LastModified"),
         stringsAsFactors = FALSE
     )
     listing <- listing[order(listing$key), , drop = FALSE]
     rownames(listing) <- NULL
     listing
+}
+
+formatBytes <- function(bytes) {
+    units <- c("B", "KB", "MB", "GB", "TB")
+    exponent <- min(floor(log(max(bytes, 1), 1000)), length(units) - 1)
+    value <- bytes / 1000^exponent
+    formatted <- if (exponent == 0) {
+        format(value, scientific = FALSE, trim = TRUE)
+    } else {
+        format(round(value, 2), scientific = FALSE, trim = TRUE, nsmall = 0)
+    }
+    paste0(formatted, " ", units[[exponent + 1]])
 }
 
 escapeHtml <- function(text) {
@@ -158,7 +172,7 @@ escapeHtml <- function(text) {
     gsub("'", "&#39;", text, fixed = TRUE)
 }
 
-#* @get /list
+#* @get /api/list
 #* @serializer json
 function(res) {
     tryCatch({
@@ -177,11 +191,13 @@ function(res) {
         rows <- if (nrow(objects)) {
             vapply(seq_len(nrow(objects)), function(index) {
                 key <- objects$key[[index]]
-                href <- paste0("download?key=", URLencode(key, reserved = TRUE))
+                href <- paste0("api/download?key=", URLencode(key, reserved = TRUE))
                 paste0(
                     "      <tr>",
                     "<td><a href=\"", escapeHtml(href), "\">",
                     escapeHtml(key), "</a></td>",
+                    "<td data-bytes=\"", objects$size[[index]], "\">",
+                    formatBytes(objects$size[[index]]), "</td>",
                     "<td><time class=\"local-time\" datetime=\"",
                     escapeHtml(objects$lastModified[[index]]), "\">",
                     escapeHtml(objects$lastModified[[index]]), "</time></td>",
@@ -189,7 +205,7 @@ function(res) {
                 )
             }, character(1), USE.NAMES = FALSE)
         } else {
-            "      <tr><td colspan=\"2\"><em>No objects</em></td></tr>"
+            "      <tr><td colspan=\"3\"><em>No objects</em></td></tr>"
         }
 
         title <- paste0("S3 objects in bucket \"", Sys.getenv("S3_BUCKET"), "\"")
@@ -200,11 +216,45 @@ function(res) {
             "  <head>",
             "    <meta charset=\"utf-8\">",
             "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "    <style>",
+            "      table { border-collapse: collapse; }",
+            "      th, td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; }",
+            "      th button { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; }",
+            "      th[data-sort-direction]::after { margin-left: 0.35rem; content: var(--sort-indicator); }",
+            "      th[data-sort-direction='ascending'] { --sort-indicator: '▲'; }",
+            "      th[data-sort-direction='descending'] { --sort-indicator: '▼'; }",
+            "    </style>",
             "    <script>",
             "      document.addEventListener('DOMContentLoaded', function () {",
             "        document.querySelectorAll('time.local-time').forEach(function (element) {",
-            "          const date = new Date(element.dateTime);",
-            "          element.textContent = date.toLocaleString();",
+            "          element.textContent = new Date(element.dateTime).toLocaleString();",
+            "        });",
+            "",
+            "        const table = document.querySelector('table.sortable');",
+            "        const headers = table.querySelectorAll('th[data-column]');",
+            "        headers.forEach(function (header) {",
+            "          header.querySelector('button').addEventListener('click', function () {",
+            "            const column = Number(header.dataset.column);",
+            "            const direction = header.dataset.sortDirection === 'ascending' ? 'descending' : 'ascending';",
+            "            const rows = Array.from(table.tBodies[0].rows);",
+            "            rows.sort(function (left, right) {",
+            "              const leftCell = left.cells[column];",
+            "              const rightCell = right.cells[column];",
+            "              let leftValue = leftCell.textContent.trim();",
+            "              let rightValue = rightCell.textContent.trim();",
+            "              if (column === 1) { leftValue = Number(leftCell.dataset.bytes); rightValue = Number(rightCell.dataset.bytes); }",
+            "              if (column === 2) { leftValue = Date.parse(leftCell.querySelector('time').dateTime); rightValue = Date.parse(rightCell.querySelector('time').dateTime); }",
+            "              const comparison = column === 0 ? leftValue.localeCompare(rightValue) : leftValue - rightValue;",
+            "              return direction === 'ascending' ? comparison : -comparison;",
+            "            });",
+            "            rows.forEach(function (row) { table.tBodies[0].appendChild(row); });",
+            "            headers.forEach(function (candidate) {",
+            "              candidate.removeAttribute('data-sort-direction');",
+            "              candidate.removeAttribute('aria-sort');",
+            "            });",
+            "            header.dataset.sortDirection = direction;",
+            "            header.setAttribute('aria-sort', direction);",
+            "          });",
             "        });",
             "      });",
             "    </script>",
@@ -216,8 +266,13 @@ function(res) {
             "    <h1>",
             title,
             "    </h1>",
-            "    <table>",
-            "      <thead><tr><th>Key</th><th>Modified</th></tr></thead>",
+            "    <p><a href=\"upload\"><button type=\"button\">Upload new file</button></a></p>",
+            "    <table class=\"sortable\">",
+            "      <thead><tr>",
+            "        <th data-column=\"0\" data-sort-direction=\"ascending\" aria-sort=\"ascending\"><button type=\"button\">Key</button></th>",
+            "        <th data-column=\"1\"><button type=\"button\">Size</button></th>",
+            "        <th data-column=\"2\"><button type=\"button\">Modified</button></th>",
+            "      </tr></thead>",
             "      <tbody>",
             rows,
             "      </tbody>",
@@ -232,12 +287,160 @@ function(res) {
     })
 }
 
-#* @get /download
-function(key = "", res) {
+validateObjectKey <- function(key) {
     if (!nzchar(key) || nchar(key, type = "bytes") > 1024 ||
+        startsWith(key, "/") ||
         grepl("[\\x00-\\x1f\\x7f]", key, perl = TRUE)) {
+        stop("A valid object key is required")
+    }
+    key
+}
+
+uploadObject <- function(file_part, requested_key = NULL) {
+    if (is.null(file_part) || is.null(file_part$value) ||
+        length(file_part$value) == 0L) {
+        stop("A file is required")
+    }
+
+    max_bytes <- 100 * 1024^2
+    byte_size <- length(file_part$value)
+    if (byte_size > max_bytes) {
+        stop("File exceeds the 100 MB limit")
+    }
+
+    original_name <- file_part$filename
+    if (is.null(original_name) || !nzchar(original_name)) {
+        stop("The uploaded file must have a filename")
+    }
+    original_name <- basename(original_name)
+
+    key <- if (is.null(requested_key) || !nzchar(requested_key)) {
+        original_name
+    } else {
+        requested_key
+    }
+    key <- validateObjectKey(key)
+
+    s3_args <- list(
+        base_url = Sys.getenv("AWS_S3_ENDPOINT"),
+        use_https = TRUE
+    )
+    exists <- withCallingHandlers(
+        do.call(aws.s3::object_exists, c(list(
+            object = key,
+            bucket = Sys.getenv("S3_BUCKET")
+        ), s3_args)),
+        message = function(message) {
+            if (identical(
+                trimws(conditionMessage(message)),
+                "Client error: (404) Not Found"
+            )) {
+                invokeRestart("muffleMessage")
+            }
+        }
+    )
+    if (isTRUE(exists)) {
+        stop(paste("Object already exists:", key))
+    }
+
+    temp_file <- tempfile("s3-upload-")
+    on.exit(unlink(temp_file), add = TRUE)
+    writeBin(file_part$value, temp_file)
+
+    uploaded <- do.call(aws.s3::put_object, c(list(
+        file = temp_file,
+        object = key,
+        bucket = Sys.getenv("S3_BUCKET"),
+        multipart = FALSE
+    ), s3_args))
+    if (!isTRUE(uploaded)) {
+        stop("S3 did not confirm the upload")
+    }
+
+    list(
+        key = key,
+        byteSize = byte_size,
+        lastModified = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+    )
+}
+
+multipartText <- function(part) {
+    if (is.null(part) || is.null(part$value)) {
+        return(NULL)
+    }
+    rawToChar(part$value)
+}
+
+#* @post /api/upload
+#* @serializer json
+function(req, res) {
+    tryCatch({
+        uploadObject(
+            file_part = req$body$file,
+            requested_key = multipartText(req$body$key)
+        )
+    }, error = function(error) {
+        message <- conditionMessage(error)
+        if (grepl("already exists", message, fixed = TRUE)) {
+            res$status <- 409
+        } else if (grepl("100 MB", message, fixed = TRUE)) {
+            res$status <- 413
+        } else {
+            res$status <- 400
+        }
+        list(error = message)
+    })
+}
+
+#* @get /upload
+#* @serializer html
+function() {
+    paste(c(
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "  <head>",
+        "    <meta charset=\"utf-8\">",
+        "    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "    <title>Upload S3 object</title>",
+        "  </head>",
+        "  <body>",
+        "    <h1>Upload S3 object</h1>",
+        "    <form method=\"post\" action=\"upload\" enctype=\"multipart/form-data\">",
+        "      <p><label>File: <input type=\"file\" name=\"file\" required></label></p>",
+        "      <p><label>Object key (optional): <input type=\"text\" name=\"key\"></label></p>",
+        "      <button type=\"submit\">Upload</button>",
+        "    </form>",
+        "  </body>",
+        "</html>"
+    ), collapse = "\n")
+}
+
+#* @post /upload
+function(req, res) {
+    tryCatch({
+        uploadObject(
+            file_part = req$body$file,
+            requested_key = multipartText(req$body$key)
+        )
+        res$status <- 303
+        res$setHeader("Location", "browse")
+        res$body <- ""
+        res
+    }, error = function(error) {
         res$status <- 400
-        return(list(error = "A valid object key is required"))
+        paste0("Upload failed: ", conditionMessage(error))
+    })
+}
+
+#* @get /api/download
+function(key = "", res) {
+    validation_error <- tryCatch({
+        key <- validateObjectKey(key)
+        NULL
+    }, error = identity)
+    if (!is.null(validation_error)) {
+        res$status <- 400
+        return(list(error = conditionMessage(validation_error)))
     }
 
     content_type <- inlineContentType(key)
