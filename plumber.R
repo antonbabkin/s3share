@@ -328,7 +328,7 @@ function(res) {
             "    <h1>",
             title,
             "    </h1>",
-            "    <p><a href=\"upload\"><button type=\"button\">Upload new file</button></a></p>",
+            "    <p><a href=\"upload\"><button type=\"button\">Upload new file</button></a> <a href=\"./\"><button type=\"button\">How to use</button></a></p>",
             "    <table class=\"sortable\">",
             "      <thead><tr>",
             "        <th data-column=\"0\" data-sort-direction=\"ascending\" aria-sort=\"ascending\"><button type=\"button\">Key</button></th>",
