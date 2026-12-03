@@ -6,8 +6,8 @@ S3 Share provides a browser and command-line interface for listing, downloading,
 
 Open the published application and use these pages:
 
-- **Browse files:** `/browse`
-- **Upload a file:** `/upload`
+- **Browse files:** `APP_URL/browse` [link](browse)
+- **Upload a file:** `APP_URL/upload` [link](upload)
 
 The browse page shows each object's key, size, modification time, and whether it is public. Click a key to download it. The table headings can be used to sort the listing.
 
@@ -23,9 +23,13 @@ Replace `APP_URL` below with the published application URL. If the deployment re
 
 ### List objects
 
+Terminal:
+
 ```bash
 curl "APP_URL/api/list"
 ```
+
+R:
 
 ```r
 library(httr2)
@@ -37,12 +41,16 @@ request("APP_URL/api/list") |>
 
 ### Download an object
 
+Terminal:
+
 ```bash
 curl -L -G \
   --data-urlencode 'key=project-a/results.csv' \
   "APP_URL/api/download" \
   --output results.csv
 ```
+
+R:
 
 ```r
 library(httr2)
@@ -56,11 +64,15 @@ The download endpoint redirects to a presigned storage URL that is valid for ten
 
 ### Upload a file
 
+Terminal:
+
 ```bash
 curl -F 'file=@results.csv' \
   -F 'key=project-a/results.csv' \
   "APP_URL/api/upload"
 ```
+
+R:
 
 ```r
 library(httr2)

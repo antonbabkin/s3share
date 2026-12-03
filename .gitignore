@@ -3,7 +3,8 @@
 
 .posit/
 logs/
-
+README.html
 
 renv/
 renv.lock
+

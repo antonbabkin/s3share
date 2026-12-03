@@ -231,3 +231,19 @@ The following environment and policy values were placeholders in the initial des
 | Test bucket or prefix | Not defined in the implementation |
 | Final read/write policy | Every caller reaching the app currently has both |
 | Final overwrite/delete policy | Overwrite is checked and rejected; delete is absent |
+
+
+# Deployment
+
+Deployment tested on Posic Connect platform.
+Files to include:
+- `renv.lock`
+- `plumber.R`
+- `README.html`
+
+```{bash}
+pandoc README.md \
+  --standalone \
+  --embed-resources \
+  --output README.html
+```

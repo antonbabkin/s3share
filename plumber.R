@@ -2,6 +2,14 @@ library(aws.s3)
 library(jsonlite)
 library(plumber)
 
+
+#* @get /
+#* @serializer html
+function(res) {
+  readChar("README.html", file.info("README.html")$size, useBytes = TRUE)
+}
+
+
 # Map only browser-safe/intentional response types; everything else is downloaded.
 inlineContentType <- function(key) {
     extension <- tolower(tools::file_ext(key))
